@@ -554,6 +554,9 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
   const nonLiveSinceRef = useRef(0);
   const liveSinceRef = useRef<number | null>(null);
   const liveActiveRef = useRef(false);
+  // False when /api/radio/live reports that per-track object storage is unreachable.
+  // The player then keeps the continuous HLS stream instead of 403-ing on track URLs.
+  const trackStorageOkRef = useRef(true);
   const liveAttachGenRef = useRef(0);
   const isReattachingRef = useRef(false);
   const liveRetryTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -737,6 +740,19 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
       }
 
       const data: RadioLiveBffResponse = await res.json();
+
+      // Storage fallback: per-track audio is served from object storage. If that is
+      // unavailable, switch to the continuous live stream so listeners still hear the station.
+      const storageOk = (data as any).track_storage_ok !== false;
+      if (storageOk !== trackStorageOkRef.current) {
+        trackStorageOkRef.current = storageOk;
+        if (!storageOk) {
+          console.warn("[RadioContext] Per-track audio storage unavailable; using continuous stream");
+          if (isPlayingRef.current) {
+            setTimeout(() => attachLiveRef.current({ force: true }), 0);
+          }
+        }
+      }
 
       const newMode = (data as any).mode;
       if (typeof (data as any).live_since === "number") {
@@ -1688,6 +1704,16 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
         if (err?.name === "NotAllowedError") {
           setEngineState("idle");
           setIsPlaying(false);
+        } else if (
+          typeof activeAudioUrl === "string" &&
+          activeAudioUrl.includes("/api/radio/audio/")
+        ) {
+          // Object storage rejected the signed URL (403/503). Keep the station audible
+          // by switching this session to the continuous stream.
+          console.warn("[RadioContext] Track storage unavailable; falling back to continuous stream");
+          trackStorageOkRef.current = false;
+          setEngineState("buffering");
+          setTimeout(() => attachLiveRef.current({ force: true }), 0);
         } else {
           setEngineState("error");
           setIsPlaying(false);
@@ -1695,8 +1721,14 @@ export function RadioProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    // If station is in autodj or mania mode, or user is playing a curated playlist, or no live stream is set: play track directly
-    if (currentMode !== "live" || activePlaylistRef.current || !streamUrl || streamUrl.trim() === "") {
+    // No stream configured: the only option is a direct track.
+    if (!streamUrl || streamUrl.trim() === "") {
+      await playCurrentTrackAudio();
+      return;
+    }
+
+    // AutoDJ / mania / curated playlist play a direct track, unless track storage is down.
+    if ((currentMode !== "live" && trackStorageOkRef.current) || activePlaylistRef.current) {
       await playCurrentTrackAudio();
       return;
     }

@@ -1,4 +1,5 @@
 import { extractR2Key } from "@/lib/r2-storage";
+import { signRadioPlaybackUrl } from "@/lib/radio/r2-signer";
 
 export type PlayableRow = {
   id: number | string;
@@ -56,6 +57,48 @@ export function stablePlaybackPath(
   const key = resolveR2Key(row);
   if (!key) return null;
   return `/api/radio/audio/${kind}/${encodeURIComponent(String(row.id))}`;
+}
+
+// Short-lived cache for the object-storage health probe. One signed HEAD per minute
+// per server instance is enough to notice an outage without slowing every poll.
+let _storageHealth: { ok: boolean; at: number } | null = null;
+const STORAGE_HEALTH_TTL_MS = 60_000;
+const STORAGE_PROBE_TIMEOUT_MS = 2_500;
+
+/**
+ * Returns true only when a playable object can actually be fetched from storage.
+ * Signing a URL is local and always succeeds while R2 is disabled or missing, so a
+ * real HEAD request is required. When this returns false the player must use the
+ * continuous live stream instead of per-track URLs.
+ */
+export async function isPlaybackStorageHealthy(row: PlayableRow): Promise<boolean> {
+  if (_storageHealth && Date.now() - _storageHealth.at < STORAGE_HEALTH_TTL_MS) {
+    return _storageHealth.ok;
+  }
+
+  const key = resolveR2Key(row);
+  if (!key) {
+    _storageHealth = { ok: false, at: Date.now() };
+    return false;
+  }
+
+  let ok = false;
+  try {
+    const signed = await signRadioPlaybackUrl(key, 120);
+    if (signed) {
+      const res = await fetch(signed, {
+        method: "HEAD",
+        cache: "no-store",
+        signal: AbortSignal.timeout(STORAGE_PROBE_TIMEOUT_MS),
+      });
+      ok = res.ok;
+    }
+  } catch {
+    ok = false;
+  }
+
+  _storageHealth = { ok, at: Date.now() };
+  return ok;
 }
 
 export function isSignedPlaybackEnabled(): boolean {

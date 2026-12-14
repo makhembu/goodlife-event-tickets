@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { neonQuery } from "@/lib/supabase-db";
 import { formatTrackTitle } from "@/lib/radio/media-helpers";
 import { getActiveListenersCount } from "@/lib/radio/listener-tracker";
-import { withPlayback } from "@/lib/radio/playback";
+import { withPlayback, isPlaybackStorageHealthy } from "@/lib/radio/playback";
 
 export const dynamic = "force-dynamic";
 
@@ -520,6 +520,9 @@ async function getTimelineFallback() {
         )
       ),
       history: [],
+      // Per-track playback needs working object storage. When it is down, clients must
+      // play the continuous stream instead of 403-ing on /api/radio/audio/*.
+      track_storage_ok: await isPlaybackStorageHealthy(currentTrack),
       stream_url: process.env.RADIO_STREAM_URL?.trim() || "https://dj.darajadigital.com/hls/stream.m3u8",
       live_drop: liveDrop ? withPlayback(liveDrop, "drop") : null,
       live_since: null,
