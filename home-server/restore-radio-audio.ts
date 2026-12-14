@@ -132,6 +132,7 @@ async function main() {
   const missing: Array<{ row: Row; key: string | null; videoId: string }> = [];
   let present = 0;
   let noKey = 0;
+  let needsSearch = 0;
 
   for (let i = 0; i < rows.length; i += 20) {
     const chunk = rows.slice(i, i + 20);
@@ -152,15 +153,25 @@ async function main() {
         present++;
         continue;
       }
+      // A row with no key is still restorable: the bridge writes a new key and
+      // the ingest webhook stores it on this same row.
       if (!r.key) noKey++;
-      const canSearch = WITH_SEARCH;
-      if (!isYoutubeId(r.row.external_id) && !canSearch) continue;
+      if (!isYoutubeId(r.row.external_id) && !WITH_SEARCH) {
+        needsSearch++;
+        continue;
+      }
       missing.push({ row: r.row, key: r.key, videoId: "" });
     }
     if ((i / 20) % 5 === 0) console.log(`checked ${Math.min(i + 20, rows.length)}/${rows.length} - missing so far ${missing.length}`);
   }
 
-  console.log(`Objects present: ${present} | missing: ${missing.length} | no usable key: ${noKey}`);
+  console.log(
+    `Objects present: ${present} | missing: ${missing.length + needsSearch} ` +
+      `(${missing.length} queued now, ${needsSearch} need --search) | rows with no usable key: ${noKey}`
+  );
+  if (noKey > 0) {
+    console.log(`${noKey} rows have no storage key. They are restored too: the bridge writes a new key and the webhook saves it on the row.`);
+  }
 
   const work = LIMIT > 0 ? missing.slice(0, LIMIT) : missing;
 
@@ -230,7 +241,10 @@ async function main() {
   let restored = 0;
   for (const row of current.rows) {
     const key = keyFromRow({ ...row, title: "", dj_name: "", external_id: null, duration_sec: null } as Row);
-    if (!key) continue;
+    if (!key) {
+      console.log(`still missing: #${row.id} (no storage key)`);
+      continue;
+    }
     try {
       await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
       restored++;
