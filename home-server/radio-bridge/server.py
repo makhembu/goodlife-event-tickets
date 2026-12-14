@@ -310,6 +310,34 @@ def invidious_playlist(url: str):
         raise HTTPException(status_code=502, detail=f"Playlist extraction error: {str(e)}")
 
 # Worker for a single track
+def run_download_with_retries(cmd, partial_glob, attempts=3, timeout=120):
+    """Run yt-dlp and retry on a transient failure such as HTTP 403.
+
+    YouTube answers 403 on some player requests. A new attempt usually works,
+    so a track is not skipped for one bad request. Partial files from a failed
+    attempt are removed before the next one.
+    """
+    last_err = "unknown error"
+    for attempt in range(1, attempts + 1):
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            last_err = f"timed out after {timeout}s"
+        except subprocess.CalledProcessError as e:
+            tail = (e.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            last_err = tail[-1] if tail else f"exit status {e.returncode}"
+        print(f"[Bridge Worker] download attempt {attempt}/{attempts} failed: {last_err}", flush=True)
+        if attempt < attempts:
+            for p in TEMP_DIR.glob(partial_glob):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            time.sleep(5 * attempt)
+    raise RuntimeError(f"yt-dlp failed after {attempts} attempts: {last_err}")
+
+
 def process_single_track(t, job_id, event_id, playlist_id, genre, s3, bucket, pub_domain, db_lock, completed_ref):
     raw_vid = str(t.get("video_id") or "").strip()
     title = str(t.get("title", "Track")).replace("/", "_").strip()
@@ -347,14 +375,20 @@ def process_single_track(t, job_id, event_id, playlist_id, genre, s3, bucket, pu
             "-f", "ba/b",
             "--no-playlist",
             "--no-warnings",
+            "--retries", "5",
+            "--fragment-retries", "5",
             "-o", f"{raw_prefix}.%(ext)s",
             yt_url
         ]
-        subprocess.run(cmd_dl, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=90)
+        # A 403 is often transient, so try the download up to 3 times.
+        run_download_with_retries(cmd_dl, f"{safe_id}.raw.*", attempts=3, timeout=120)
 
-        candidates = list(TEMP_DIR.glob(f"{safe_id}.raw.*"))
+        candidates = [
+            p for p in TEMP_DIR.glob(f"{safe_id}.raw.*")
+            if not p.name.endswith((".part", ".ytdl"))
+        ]
         if not candidates:
-            raise RuntimeError(f"No raw audio file found for {vid}")
+            raise RuntimeError(f"No raw audio file found for {raw_vid or safe_id}")
         raw_audio = candidates[0]
 
         # 2. Single-pass loudnorm + mp3 160k encoding directly from native stream

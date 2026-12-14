@@ -6,6 +6,10 @@
  *   ./node_modules/.bin/tsx home-server/restore-radio-audio.ts --limit 20
  *   ./node_modules/.bin/tsx home-server/restore-radio-audio.ts            # all rows with a YouTube id
  *   ./node_modules/.bin/tsx home-server/restore-radio-audio.ts --search   # also title-search rows
+ *   ./node_modules/.bin/tsx home-server/restore-radio-audio.ts --report   # list rows still missing a file
+ *
+ * --report lists every row with no file in the bucket: its key, its id, why the
+ * file is missing and the next step. It writes nothing and queues no job.
  *
  * How it works:
  *  1. Reads radio_sets rows whose object is missing from the R2 bucket (HEAD 404).
@@ -42,6 +46,7 @@ function arg(name: string): string | null {
 
 const DRY_RUN = process.argv.includes("--dry-run");
 const WITH_SEARCH = process.argv.includes("--search");
+const REPORT = process.argv.includes("--report");
 const LIMIT = Number(arg("limit") || 0);
 const BATCH = Number(arg("batch") || 10);
 const BRIDGE_URL = (arg("bridge") || process.env.RADIO_BRIDGE_LOCAL_URL || "http://127.0.0.1:8283").replace(/\/+$/, "");
@@ -129,7 +134,7 @@ async function main() {
   );
   console.log(`Rows in library: ${rows.length}`);
 
-  const missing: Array<{ row: Row; key: string | null; videoId: string }> = [];
+  const missing: Array<{ row: Row; key: string | null; videoId: string; skip: boolean }> = [];
   let present = 0;
   let noKey = 0;
   let needsSearch = 0;
@@ -156,11 +161,9 @@ async function main() {
       // A row with no key is still restorable: the bridge writes a new key and
       // the ingest webhook stores it on this same row.
       if (!r.key) noKey++;
-      if (!isYoutubeId(r.row.external_id) && !WITH_SEARCH) {
-        needsSearch++;
-        continue;
-      }
-      missing.push({ row: r.row, key: r.key, videoId: "" });
+      const hasId = isYoutubeId(r.row.external_id);
+      if (!hasId && !WITH_SEARCH) needsSearch++;
+      missing.push({ row: r.row, key: r.key, videoId: "", skip: !hasId && !WITH_SEARCH });
     }
     if ((i / 20) % 5 === 0) console.log(`checked ${Math.min(i + 20, rows.length)}/${rows.length} - missing so far ${missing.length}`);
   }
@@ -173,7 +176,30 @@ async function main() {
     console.log(`${noKey} rows have no storage key. They are restored too: the bridge writes a new key and the webhook saves it on the row.`);
   }
 
-  const work = LIMIT > 0 ? missing.slice(0, LIMIT) : missing;
+  if (REPORT) {
+    const lines = missing.map((m) => {
+      const hasId = isYoutubeId(m.row.external_id);
+      return {
+        id: m.row.id,
+        title: m.row.title.replace(/\s+/g, " ").slice(0, 50),
+        key: m.key || "-",
+        externalId: m.row.external_id || "-",
+        reason: m.key ? "no file in bucket" : "no usable storage key",
+        next: hasId ? "retry download" : "needs --search (title match)",
+      };
+    });
+    console.log(`\nRows still missing a file: ${lines.length}\n`);
+    console.log(["id", "title", "key", "external_id", "reason", "next step"].join("\t"));
+    for (const l of lines) console.log([l.id, `"${l.title}"`, l.key, l.externalId, l.reason, l.next].join("\t"));
+    const reasons = new Map<string, number>();
+    for (const l of lines) reasons.set(l.reason, (reasons.get(l.reason) || 0) + 1);
+    console.log(`\nSummary: ${[...reasons].map(([k, v]) => `${v} with ${k}`).join(", ") || "none"}`);
+    console.log(`Rows that need a title search: ${lines.filter((l) => l.next.startsWith("needs")).length}`);
+    await pool.end();
+    return;
+  }
+
+  const work = (LIMIT > 0 ? missing.slice(0, LIMIT) : missing).filter((item) => !item.skip);
 
   // Give id-less rows a stable id so the ingest webhook updates them instead of inserting a duplicate.
   for (const item of work) {
@@ -206,12 +232,28 @@ async function main() {
       url: item.videoId.length === 11 ? `https://www.youtube.com/watch?v=${item.videoId}` : "",
     }));
 
+    // The bridge may be restarting: try the same batch again before giving up.
+    let job: { job_id: string; total_tracks: number } | null = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        job = await bridgeCall<{ job_id: string; total_tracks: number }>(secret, "/jobs/create", {
+          tracks,
+          genre: "Afro House",
+          event_id: 2,
+        });
+        break;
+      } catch (err: any) {
+        console.error(`[batch ${i / BATCH + 1}] create failed (try ${attempt}/3): ${err?.message || err}`);
+        if (attempt < 3) await sleep(60000);
+      }
+    }
+    if (!job) {
+      failedBatches++;
+      console.log(`Progress: ${Math.min(i + BATCH, work.length)}/${work.length} queued, ${failedBatches} batch errors`);
+      continue;
+    }
+
     try {
-      const job = await bridgeCall<{ job_id: string; total_tracks: number }>(secret, "/jobs/create", {
-        tracks,
-        genre: "Afro House",
-        event_id: 2,
-      });
       console.log(`[batch ${i / BATCH + 1}] job ${job.job_id} queued (${tracks.length} tracks)`);
 
       const deadline = Date.now() + 45 * 60 * 1000;
@@ -227,7 +269,7 @@ async function main() {
       done += chunk.length;
     } catch (err: any) {
       failedBatches++;
-      console.error(`[batch ${i / BATCH + 1}] failed: ${err?.message || err}`);
+      console.error(`[batch ${i / BATCH + 1}] status check failed: ${err?.message || err}`);
     }
     console.log(`Progress: ${Math.min(i + BATCH, work.length)}/${work.length} queued, ${failedBatches} batch errors`);
   }
