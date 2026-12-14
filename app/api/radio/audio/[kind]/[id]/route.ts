@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { neonQuery } from "@/lib/supabase-db";
 import { signRadioPlaybackUrl } from "@/lib/radio/r2-signer";
 import { resolveR2Key, playbackTtlSec } from "@/lib/radio/playback";
+import { hasLocalMedia, localMediaUrl, safeMediaKey } from "@/lib/radio/local-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -139,6 +140,19 @@ async function handleAudioRequest(req: NextRequest, context: AudioRouteContext, 
 
   // Drops are public station announcements, soundboard clips, and voice IDs.
   // They are stored on public R2 / local paths, never in the private sets bucket.
+  // Local-disk copy wins: it plays even when R2 is down or not configured.
+  const localTarget = resolveLocalPlaybackTarget(row);
+  if (localTarget) {
+    return new NextResponse(null, {
+      status: 307,
+      headers: {
+        Location: localTarget,
+        "Cache-Control": "public, max-age=300, stale-while-revalidate=60",
+        "Accept-Ranges": "bytes",
+      },
+    });
+  }
+
   if (kind === "drop") {
     let dropUrl = (row.audio_url || "").trim();
     if (
@@ -149,7 +163,7 @@ async function handleAudioRequest(req: NextRequest, context: AudioRouteContext, 
       const publicBase = (
         process.env.R2_PUBLIC_DOMAIN ||
         process.env.RADIO_R2_PUBLIC_DOMAIN ||
-        "https://pub-a4616bfcc17e435a86f092c95d4e603b.r2.dev"
+        "https://pub-c36039f8150941c8a395371f6387adf5.r2.dev"
       ).replace(/\/+$/, "");
       dropUrl = `${publicBase}/${dropUrl.replace(/^\/+/, "")}`;
     }
@@ -200,6 +214,34 @@ async function handleAudioRequest(req: NextRequest, context: AudioRouteContext, 
     status: 307,
     headers: redirectCacheHeaders,
   });
+}
+
+/**
+ * Returns the local playback URL for a row when its media exists on disk.
+ * Understands r2_key, a bare key in audio_url, a /-path, and /api/radio/local/... URLs.
+ */
+function resolveLocalPlaybackTarget(row: any): string | null {
+  const audioUrl = typeof row.audio_url === "string" ? row.audio_url.trim() : "";
+  const candidates: string[] = [];
+
+  const r2Key = resolveR2Key({ ...row, audio_url: row.audio_url, r2_key: row.r2_key });
+  if (r2Key) candidates.push(r2Key);
+
+  if (audioUrl.startsWith("/api/radio/local/")) {
+    candidates.push(audioUrl.slice("/api/radio/local/".length));
+  } else if (audioUrl.startsWith("/")) {
+    candidates.push(audioUrl.replace(/^\/+/, ""));
+  } else if (audioUrl && !audioUrl.startsWith("http")) {
+    candidates.push(audioUrl);
+  }
+
+  for (const candidate of candidates) {
+    const key = safeMediaKey(candidate);
+    if (key && hasLocalMedia(key)) {
+      return localMediaUrl(key);
+    }
+  }
+  return null;
 }
 
 export async function GET(req: NextRequest, context: AudioRouteContext) {

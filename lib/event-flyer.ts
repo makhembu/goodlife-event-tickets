@@ -1,7 +1,7 @@
 const R2_DOMAIN = (
   process.env.NEXT_PUBLIC_R2_DOMAIN ||
   process.env.R2_PUBLIC_DOMAIN ||
-  "https://pub-a4616bfcc17e435a86f092c95d4e603b.r2.dev"
+  "https://pub-c36039f8150941c8a395371f6387adf5.r2.dev"
 ).replace(/\/+$/, "");
 
 export const DEFAULT_FLAGSHIP_FLYER = `${R2_DOMAIN}/posters/flyer.png`;

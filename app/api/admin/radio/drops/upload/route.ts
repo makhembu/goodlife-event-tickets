@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin-auth";
 import { uploadDropBufferToR2 } from "@/lib/radio/r2-signer";
+import { saveLocalDrop } from "@/lib/radio/local-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -48,13 +49,28 @@ export async function POST(req: NextRequest) {
         console.warn("[drops/upload] R2 upload failed, falling back to data URI:", r2Err?.message);
       }
 
-      const finalUrl = r2Url || `data:${fileMime};base64,${buffer.toString("base64")}`;
+      let finalUrl: string | null = r2Url;
+      let storage = r2Url ? "r2" : "";
+
+      // Local-disk fallback: keep the audio playable when R2 is down or unset.
+      if (!finalUrl) {
+        const local = await saveLocalDrop(buffer, `${cleanName}.${fileMime.includes("mp4") ? "mp4" : fileMime.includes("wav") ? "wav" : fileMime.includes("mpeg") ? "mp3" : "webm"}`);
+        if (local) {
+          finalUrl = local.url;
+          storage = "local";
+        }
+      }
+
+      if (!finalUrl) {
+        finalUrl = `data:${fileMime};base64,${buffer.toString("base64")}`;
+        storage = "data_uri";
+      }
 
       return NextResponse.json({
         success: true,
         audio_url: finalUrl,
         size_bytes: buffer.length,
-        storage: r2Url ? "r2" : "data_uri",
+        storage,
       });
     }
 
@@ -92,13 +108,28 @@ export async function POST(req: NextRequest) {
       console.warn("[drops/upload] R2 upload failed:", r2Err?.message);
     }
 
-    const finalUrl = r2Url || `data:audio/mp3;base64,${rawBase64}`;
+    let finalUrl: string | null = r2Url;
+    let storage = r2Url ? "r2" : "";
+
+    // Local-disk fallback: keep the audio playable when R2 is down or unset.
+    if (!finalUrl) {
+      const local = await saveLocalDrop(buffer, `${cleanName}.mp3`);
+      if (local) {
+        finalUrl = local.url;
+        storage = "local";
+      }
+    }
+
+    if (!finalUrl) {
+      finalUrl = `data:audio/mp3;base64,${rawBase64}`;
+      storage = "data_uri";
+    }
 
     return NextResponse.json({
       success: true,
       audio_url: finalUrl,
       size_bytes: buffer.length,
-      storage: r2Url ? "r2" : "data_uri",
+      storage,
     });
   } catch (err: any) {
     console.error("[drops/upload] Error uploading drop audio:", err);

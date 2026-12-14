@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin-auth";
 import { neonQuery } from "@/lib/supabase-db";
 import { uploadDropBufferToR2 } from "@/lib/radio/r2-signer";
+import { saveLocalDrop } from "@/lib/radio/local-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -41,6 +42,10 @@ export async function POST(req: NextRequest) {
         });
         if (r2Url) {
           cleanAudioUrl = r2Url;
+        } else {
+          // Local-disk fallback keeps the drop playable without R2.
+          const local = await saveLocalDrop(buffer, `${cleanName}.${ext}`);
+          if (local) cleanAudioUrl = local.url;
         }
       } catch (uploadErr) {
         console.warn("[live-inject] Base64 R2 upload fallback:", uploadErr);
